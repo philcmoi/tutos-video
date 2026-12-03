@@ -1,5 +1,7 @@
 <?php
 // src/YouTubeHelper.php
+declare(strict_types=1);
+
 namespace App;
 
 class YouTubeHelper
@@ -20,7 +22,6 @@ class YouTubeHelper
                 return $m[1];
             }
         }
-        // Si c'est déjà un ID
         if (preg_match('/^[a-zA-Z0-9_-]{11}$/', $url)) {
             return $url;
         }
@@ -40,7 +41,9 @@ class YouTubeHelper
      */
     public static function fetchMetadata(string $videoId, string $apiKey): ?array
     {
-        if (empty($apiKey)) return null;
+        if (empty($apiKey)) {
+            return null;
+        }
 
         $url = 'https://www.googleapis.com/youtube/v3/videos?' . http_build_query([
             'id' => $videoId,
@@ -49,10 +52,14 @@ class YouTubeHelper
         ]);
 
         $response = @file_get_contents($url);
-        if ($response === false) return null;
+        if ($response === false) {
+            return null;
+        }
 
         $data = json_decode($response, true);
-        if (empty($data['items'][0])) return null;
+        if (empty($data['items'][0])) {
+            return null;
+        }
 
         $item = $data['items'][0];
         return [
@@ -65,7 +72,6 @@ class YouTubeHelper
 
     private static function parseDuration(string $iso): int
     {
-        // PT1H30M15S -> secondes
         preg_match('/PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/', $iso, $m);
         return ((int)($m[1] ?? 0)) * 3600 + ((int)($m[2] ?? 0)) * 60 + (int)($m[3] ?? 0);
     }

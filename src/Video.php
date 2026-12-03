@@ -1,5 +1,7 @@
 <?php
 // src/Video.php
+declare(strict_types=1);
+
 namespace App;
 
 use PDO;
@@ -37,20 +39,26 @@ class Video
 
     public function findBySlug(string $slug): ?array
     {
-        $stmt = $this->db->prepare("SELECT * FROM videos WHERE slug = :slug AND published = 1");
+        $stmt = $this->db->prepare(
+            "SELECT v.*, c.name AS category_name, c.slug AS category_slug
+             FROM videos v
+             LEFT JOIN categories c ON v.category_id = c.id
+             WHERE v.slug = :slug AND v.published = 1"
+        );
         $stmt->execute([':slug' => $slug]);
         return $stmt->fetch() ?: null;
     }
 
     public function listAll(int $page = 1, int $perPage = 12, ?string $search = null, ?int $categoryId = null): array
     {
-        $offset = ($page - 1) * $perPage;
-        $where = "WHERE v.published = 1";
+        $page    = max(1, $page);
+        $perPage = max(1, $perPage);
+        $offset  = ($page - 1) * $perPage;
+
+        $where  = "WHERE v.published = 1";
         $params = [];
 
         if ($search !== null && $search !== '') {
-            // LIKE sur 3 colonnes avec 3 placeholders distincts
-            // (EMULATE_PREPARES = false interdit la réutilisation d'un placeholder)
             $where .= " AND (v.title LIKE :s1 OR v.description LIKE :s2 OR v.tags LIKE :s3)";
             $like = '%' . $search . '%';
             $params[':s1'] = $like;
@@ -62,7 +70,18 @@ class Video
             $params[':cat'] = $categoryId;
         }
 
-        $sql = "SELECT SQL_CALC_FOUND_ROWS v.*, c.name AS category_name, c.slug AS category_slug
+        $countSql = "SELECT COUNT(*)
+                     FROM videos v
+                     LEFT JOIN categories c ON v.category_id = c.id
+                     {$where}";
+        $countStmt = $this->db->prepare($countSql);
+        foreach ($params as $k => $v) {
+            $countStmt->bindValue($k, $v);
+        }
+        $countStmt->execute();
+        $total = (int)$countStmt->fetchColumn();
+
+        $sql = "SELECT v.*, c.name AS category_name, c.slug AS category_slug
                 FROM videos v
                 LEFT JOIN categories c ON v.category_id = c.id
                 {$where}
@@ -73,14 +92,17 @@ class Video
         foreach ($params as $k => $v) {
             $stmt->bindValue($k, $v);
         }
-        $stmt->bindValue(':limit', $perPage, PDO::PARAM_INT);
-        $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
+        $stmt->bindValue(':limit',  $perPage, PDO::PARAM_INT);
+        $stmt->bindValue(':offset', $offset,  PDO::PARAM_INT);
         $stmt->execute();
         $items = $stmt->fetchAll();
 
-        $total = (int)$this->db->query("SELECT FOUND_ROWS()")->fetchColumn();
-
-        return ['items' => $items, 'total' => $total, 'page' => $page, 'perPage' => $perPage];
+        return [
+            'items'   => $items,
+            'total'   => $total,
+            'page'    => $page,
+            'perPage' => $perPage,
+        ];
     }
 
     public function incrementViews(int $id): void
@@ -118,7 +140,9 @@ class Video
         while (true) {
             $stmt = $this->db->prepare("SELECT COUNT(*) FROM videos WHERE slug = :s");
             $stmt->execute([':s' => $slug]);
-            if ($stmt->fetchColumn() == 0) return $slug;
+            if ((int)$stmt->fetchColumn() === 0) {
+                return $slug;
+            }
             $slug = $base . '-' . (++$i);
         }
     }
@@ -126,7 +150,11 @@ class Video
     public static function slugify(string $text): string
     {
         $text = iconv('UTF-8', 'ASCII//TRANSLIT//IGNORE', $text);
-        $text = strtolower(preg_replace('/[^a-zA-Z0-9]+/', '-', $text));
-        return trim($text, '-');
+        if ($text === false) {
+            $text = '';
+        }
+        $text = strtolower(preg_replace('/[^a-zA-Z0-9]+/', '-', $text) ?? '');
+        $text = trim($text, '-');
+        return $text !== '' ? $text : 'video';
     }
 }

@@ -2,9 +2,9 @@
 // public/index.php
 declare(strict_types=1);
 
-session_start();
+require __DIR__ . '/../bootstrap.php';
 
-// --- Autoload manuel (PSR-4 simplifié) ---
+// --- Autoload PSR-4 simplifié ---
 spl_autoload_register(function (string $class): void {
     $prefix = 'App\\';
     if (strncmp($class, $prefix, strlen($prefix)) !== 0) {
@@ -20,33 +20,46 @@ spl_autoload_register(function (string $class): void {
 use App\Database;
 use App\Router;
 use App\Video;
+use App\ExternalLink;
 
-$config = require __DIR__ . '/../config/config.php';
+// --- Configuration ---
+$configFile = __DIR__ . '/../config/config.php';
+if (!is_file($configFile)) {
+    http_response_code(500);
+    exit('Fichier de configuration manquant : config/config.php');
+}
+$config = require $configFile;
+
+// --- Connexion BDD ---
 $db = Database::getInstance($config['db']);
-$videoModel = new Video($db);
-$router = new Router();
 
-// Préfixe d'URL sous lequel est installé le projet
-// (mettre '' si VirtualHost dédié à la racine)
-define('BASE_PATH', '/tutos-video/public');
+// --- Modèles ---
+$videoModel        = new Video($db);
+$externalLinkModel = new ExternalLink($db);
+$router            = new Router();
 
-// URL de base vers index.php (utilisée pour tous les liens/formulaires)
-define('BASE_URL', BASE_PATH . '/index.php');
+// --- Constantes globales utilisées par les templates ---
+$scriptName = $_SERVER['SCRIPT_NAME'] ?? '/index.php';
+$baseUrl    = rtrim(str_replace('\\', '/', str_replace('/index.php', '', $scriptName)), '/');
 
-// --- Token CSRF (généré une fois par session) ---
+if (!defined('BASE_PATH'))  { define('BASE_PATH',  $baseUrl); }
+if (!defined('BASE_URL'))   { define('BASE_URL',   $baseUrl); }
+if (!defined('ASSETS_URL')) { define('ASSETS_URL', $baseUrl . '/assets'); }
+
+// --- Token CSRF ---
 if (empty($_SESSION['csrf'])) {
     $_SESSION['csrf'] = bin2hex(random_bytes(32));
 }
 
-// --- Page d'accueil ---
-$router->get('/', function () use ($videoModel, $config) {
-    $page = max(1, (int)($_GET['page'] ?? 1));
+// --- Routes ---
+$router->get('/', function () use ($videoModel, $externalLinkModel) {
+    $page   = max(1, (int)($_GET['page'] ?? 1));
     $search = trim($_GET['q'] ?? '');
-    $data = $videoModel->listAll($page, 12, $search ?: null);
+    $data   = $videoModel->listAll($page, 12, $search ?: null);
+    $externalLinks = $externalLinkModel->listAll();
     require __DIR__ . '/../templates/home.php';
 });
 
-// --- Détail d'une vidéo ---
 $router->get('/video/{slug}', function ($params) use ($videoModel) {
     $video = $videoModel->findBySlug($params['slug']);
     if (!$video) {
@@ -57,15 +70,13 @@ $router->get('/video/{slug}', function ($params) use ($videoModel) {
     require __DIR__ . '/../templates/video.php';
 });
 
-// --- API JSON pour AJAX ---
 $router->get('/api/videos', function () use ($videoModel) {
     header('Content-Type: application/json; charset=utf-8');
-    $page = max(1, (int)($_GET['page'] ?? 1));
+    $page   = max(1, (int)($_GET['page'] ?? 1));
     $search = $_GET['q'] ?? null;
     echo json_encode($videoModel->listAll($page, 12, $search));
 });
 
-// --- Espace admin (protégé) ---
 $router->get('/admin', function () use ($db) {
     if (empty($_SESSION['admin'])) {
         header('Location: ' . BASE_URL . '/admin/login');
@@ -99,25 +110,17 @@ $router->get('/admin/logout', function () {
     exit;
 });
 
-// --- Ajout d'une vidéo ---
 $router->post('/admin/videos', function () use ($videoModel) {
-    if (empty($_SESSION['admin'])) {
-        http_response_code(403);
-        exit;
-    }
-
-    // Vérification CSRF
+    if (empty($_SESSION['admin'])) { http_response_code(403); exit; }
     if (!hash_equals($_SESSION['csrf'] ?? '', $_POST['csrf'] ?? '')) {
         http_response_code(403);
         exit('CSRF invalide');
     }
-
     $youtubeId = \App\YouTubeHelper::extractId($_POST['youtube_url'] ?? '');
     if (!$youtubeId) {
         header('Location: ' . BASE_URL . '/admin?error=url_invalide');
         exit;
     }
-
     $videoModel->create([
         'title'       => $_POST['title'],
         'youtube_id'  => $youtubeId,
@@ -126,17 +129,12 @@ $router->post('/admin/videos', function () use ($videoModel) {
         'level'       => $_POST['level'] ?? 'debutant',
         'tags'        => $_POST['tags'] ?? null,
     ]);
-
     header('Location: ' . BASE_URL . '/admin?success=1');
     exit;
 });
 
-// --- Suppression d'une vidéo ---
 $router->post('/admin/videos/{id}/delete', function ($params) use ($videoModel) {
-    if (empty($_SESSION['admin'])) {
-        http_response_code(403);
-        exit;
-    }
+    if (empty($_SESSION['admin'])) { http_response_code(403); exit; }
     if (!hash_equals($_SESSION['csrf'] ?? '', $_POST['csrf'] ?? '')) {
         http_response_code(403);
         exit('CSRF invalide');
@@ -146,33 +144,30 @@ $router->post('/admin/videos/{id}/delete', function ($params) use ($videoModel) 
     exit;
 });
 
-// --- Normalisation de l'URI ---
-// Priorité à PATH_INFO : permet d'utiliser index.php/video/slug, index.php/api/videos,
-// index.php/admin, etc. SANS rewrite Apache ni VirtualHost.
+// --- Normalisation de l'URI (WAMP + Linux + sous-répertoire) ---
+$uri = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?? '/';
+
 if (!empty($_SERVER['PATH_INFO'])) {
     $uri = $_SERVER['PATH_INFO'];
 } else {
-    $uri = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH) ?? '/';
-
-    // Écrase les doubles slashes (localhost//tutos → localhost/tutos)
-    $uri = preg_replace('#/+#', '/', $uri);
-
-    // Retire BASE_PATH + /index.php si présent
-    $basePrefix = BASE_PATH . '/index.php';
-    if (str_starts_with($uri, $basePrefix)) {
-        $uri = substr($uri, strlen($basePrefix)) ?: '/';
-    } elseif (str_starts_with($uri, BASE_PATH)) {
-        $uri = substr($uri, strlen(BASE_PATH)) ?: '/';
+    $scriptName = $_SERVER['SCRIPT_NAME'] ?? '/index.php';
+    $baseDir    = rtrim(str_replace('\\', '/', dirname($scriptName)), '/');
+    if ($baseDir !== '' && $baseDir !== '.' && $baseDir !== '/' && str_starts_with($uri, $baseDir)) {
+        $uri = substr($uri, strlen($baseDir));
+    }
+    if (str_starts_with($uri, '/index.php')) {
+        $uri = substr($uri, strlen('/index.php'));
     }
 }
 
-// Écrase les doubles slashes au cas où PATH_INFO en contiendrait
-$uri = preg_replace('#/+#', '/', $uri);
-
-// Racine explicite
-if ($uri === '' || $uri === '/index.php') {
+$uri = preg_replace('#/+#', '/', (string)$uri);
+if ($uri === '' || $uri === '/') {
     $uri = '/';
 }
 
-// --- Dispatch ---
-$router->dispatch($_SERVER['REQUEST_METHOD'], $uri);
+// --- Dispatch (HEAD → GET) ---
+$method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+if ($method === 'HEAD') {
+    $method = 'GET';
+}
+$router->dispatch($method, $uri);
